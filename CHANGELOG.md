@@ -2,6 +2,11 @@
 
 All notable changes to **Volume Controller Plus** will be documented in this file.
 
+## [1.1.2] - 2026-11-28
+
+### 🎨 Visual & UI Design Enhancements
+- **Background Image Transparency**: Added a configurable `0–100%` transparency slider to the action settings. The background image updates immediately while the dial, tick marks, gauge, and text remain fully visible.
+
 ## [1.1.1] - 2026-08-22
 
 ### 🎨 Visual & UI Design Enhancements

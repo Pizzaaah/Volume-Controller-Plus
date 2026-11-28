@@ -176,6 +176,7 @@ class VolumeControl(ActionBase):
         self._cached_font_file = None
         self._cached_title_font_size = 14
         self._cached_base_bg = None
+        self._cached_background_transparency = None
         self._cached_vol_mask = None
         self._cached_midground = None
         self._cached_midground_key = None
@@ -1260,9 +1261,17 @@ class VolumeControl(ActionBase):
 
     def generate_volume_image(self, volume: int, is_muted: bool, peak: float = 0.0) -> Image.Image:
         width, height = 200 * RENDER_SCALE, 100 * RENDER_SCALE
-        
+        settings = self.get_settings() or {}
+
+        try:
+            background_transparency = int(round(float(settings.get("background_transparency", 0))))
+        except (TypeError, ValueError):
+            background_transparency = 0
+        background_transparency = max(0, min(100, background_transparency))
+
         # 1. Load/Generate Base Background with Ticks & Gauge Track (cached to avoid drawing lines/arcs every frame)
-        if self._cached_base_bg is None:
+        if (self._cached_base_bg is None or
+            self._cached_background_transparency != background_transparency):
             if self.bg_image is None:
                 bg_path = os.path.join(self.plugin_base.PATH, "assets", "background-volume.png")
                 try:
@@ -1272,6 +1281,10 @@ class VolumeControl(ActionBase):
                     
             if self.bg_image is not None:
                 bg = self.bg_image.resize((width, height), Image.Resampling.LANCZOS)
+                if background_transparency > 0:
+                    opacity = (100 - background_transparency) / 100.0
+                    alpha = bg.getchannel("A").point(lambda value: round(value * opacity))
+                    bg.putalpha(alpha)
             else:
                 bg = Image.new("RGBA", (width, height), (30, 30, 32, 255))
                 
@@ -1321,9 +1334,9 @@ class VolumeControl(ActionBase):
                 bg_draw.ellipse([(xc - cap_r, yc - cap_r), (xc + cap_r, yc + cap_r)], fill=track_color)
             
             self._cached_base_bg = bg
+            self._cached_background_transparency = background_transparency
 
         # 2. Get settings/labels that form the midground cache key
-        settings = self.get_settings() or {}
         active = getattr(self, "active_device_index", 1)
         device_switch_enabled = settings.get("device_switch", False)
         volume_format = settings.get("volume_format", "percent")
@@ -1364,7 +1377,8 @@ class VolumeControl(ActionBase):
             font_name,
             font_path,
             active,
-            device_switch_enabled
+            device_switch_enabled,
+            background_transparency
         )
 
         cx, cy = 70 * RENDER_SCALE, 104 * RENDER_SCALE
@@ -2117,7 +2131,31 @@ class VolumeControl(ActionBase):
         is_live_meter_enabled = settings.get("live_meter", True)
         self.live_meter_row.set_active(is_live_meter_enabled)
 
-        # 9. Custom Icon selection
+        # 9. Background Image Transparency
+        try:
+            background_transparency = int(round(float(settings.get("background_transparency", 0))))
+        except (TypeError, ValueError):
+            background_transparency = 0
+        background_transparency = max(0, min(100, background_transparency))
+
+        self.background_transparency_row = Adw.ActionRow(
+            title="Background Transparency",
+            subtitle=f"{background_transparency}% transparent"
+        )
+        self.background_transparency_scale = Gtk.Scale.new_with_range(
+            Gtk.Orientation.HORIZONTAL,
+            0,
+            100,
+            1
+        )
+        self.background_transparency_scale.set_value(background_transparency)
+        self.background_transparency_scale.set_digits(0)
+        self.background_transparency_scale.set_valign(Gtk.Align.CENTER)
+        self.background_transparency_scale.set_hexpand(True)
+        self.background_transparency_scale.set_size_request(180, -1)
+        self.background_transparency_row.add_suffix(self.background_transparency_scale)
+
+        # 10. Custom Icon selection
         custom_icon_val = settings.get("custom_icon", "")
         self.icon_row = Adw.ActionRow(
             title="Device Icon",
@@ -2179,6 +2217,7 @@ class VolumeControl(ActionBase):
         self.custom_app_row_2.connect("notify::text", self.on_custom_app_2_changed)
         self.step_selector.connect("notify::selected-item", self.on_step_changed)
         self.live_meter_row.connect("notify::active", self.on_live_meter_toggled)
+        self.background_transparency_scale.connect("value-changed", self.on_background_transparency_changed)
         self.choose_icon_button.connect("clicked", self.on_choose_icon_clicked)
         self.clear_icon_button.connect("clicked", self.on_clear_icon_clicked)
         self.choose_icon_button_2.connect("clicked", self.on_choose_icon_2_clicked)
@@ -2224,6 +2263,7 @@ class VolumeControl(ActionBase):
             self.custom_app_row_2,
             self.step_selector,
             self.live_meter_row,
+            self.background_transparency_row,
             self.icon_expander
         ]
 
@@ -2393,6 +2433,14 @@ class VolumeControl(ActionBase):
             if not self.tick_timer_id and self.running:
                 self.tick_timer_id = GLib.timeout_add(25, self.on_tick_update)
                 
+        self.update_ui_rendering(force=True)
+
+    def on_background_transparency_changed(self, scale, *args):
+        transparency = int(round(scale.get_value()))
+        settings = self.get_settings() or {}
+        settings["background_transparency"] = transparency
+        self.set_settings(settings)
+        self.background_transparency_row.set_subtitle(f"{transparency}% transparent")
         self.update_ui_rendering(force=True)
 
     def on_choose_icon_clicked(self, button):
