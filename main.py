@@ -21,7 +21,7 @@ class PluginTemplate(PluginBase):
         self.volume_control_holder = ActionHolder(
             plugin_base = self,
             action_base = VolumeControl,
-            action_id = "com_oparada_VolumeControllerPlus::VolumeControl",
+            action_id = "com_Pizzaaah_VolumeControllerPlus::VolumeControl",
             action_name = "Volume Controller Plus",
             icon = Gtk.Image(file=os.path.join(self.PATH, "assets", "Action_icon.png")),
             action_support = {
@@ -35,7 +35,7 @@ class PluginTemplate(PluginBase):
         # Register plugin
         self.register(
             plugin_name = "Volume Control for Stream Deck Plus",
-            github_repo = "https://github.com/oparada1988/Volume-Controller-Plus",
+            github_repo = "https://github.com/Pizzaaah/Volume-Controller-Plus_fork",
             plugin_version = "1.1.1",
             app_version = "1.0.0-alpha"
         )

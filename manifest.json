@@ -1,13 +1,13 @@
 {
     "version": "1.1.1",
     "thumbnail": "assets/thumbnail.png",
-    "id": "com_oparada_VolumeControllerPlus",
-    "name": "Volume Control for Stream Deck Plus",
+    "id": "com_Pizzaaah_VolumeControllerPlus",
+    "name": "SD+ Volume Controller (Pizzaaah Fork)",
     "descriptions": {
-        "en_US": "Official-style Volume Controller for Stream Deck Plus, allowing volume adjustment via dials and mute toggle via push/touch."
+        "en_US": "Official-style Volume Controller for Stream Deck Plus, allowing volume adjustment via dials and mute toggle via push/touch. (original project by oparada1988, fork by Pizzaaah)"
     },
     "short-descriptions": {
-        "en_US": "Stream Deck Plus Volume Controller"
+        "en_US": "SD+ Volume Controller (Pizzaaah Fork)"
     },
     "tags": "Audio",
     "minimum-version": "1.0.0",
