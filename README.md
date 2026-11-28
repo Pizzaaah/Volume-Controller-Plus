@@ -1,5 +1,5 @@
 # Continuation of Volume Control Plus for StreamController
-<img width="1000" height="360" alt="g31" src="https://github.com/user-attachments/assets/254e6175-572e-4f63-beaa-333d7a278b89" />
+<img width="1000" height="360" alt="g31" src="https://raw.githubusercontent.com/Pizzaaah/Volume-Controller-Plus/refs/heads/main/assets/thumbnail.png" />
 
 ## THIS IS NOT MY CREATION. THIS IS ONLY A CONTINUATION OF oparada1988's PROJECT, WHICH HAS BEEN DISCONTINUED. 
 
