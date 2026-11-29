@@ -24,126 +24,170 @@ import globals as gl
 
 RENDER_SCALE = 2
 
+
+def next_slot_index(active: int, count: int, direction: int) -> int:
+    """Return the next active slot, wrapping within the configured count."""
+    count = max(1, min(4, count))
+    active = max(1, min(count, active))
+    return ((active - 1 + direction) % count) + 1
+
+
 class VolumePeakMonitor:
+    """Peak monitor for a device or one/more application sink-input streams."""
     def __init__(self):
         self.device_id = "@DEFAULT_AUDIO_SINK@"
         self.is_source = False
+        self.application = False
+        self.application_stream_ids: list[str] = []
         self.peak = 0.0
         self.running = False
-        self.proc = None
-        self.thread = None
-        self.lock = threading.Lock()
+        self.lock = threading.RLock()
+        self._process_lock = threading.RLock()
+        self._processes: dict[str, subprocess.Popen] = {}
+        self._stream_peaks: dict[str, float] = {}
+        self._threads: list[threading.Thread] = []
+        self._generation = 0
 
-    def start(self, device_id: str, is_source: bool = False):
-        if self.running and self.device_id == device_id and self.is_source == is_source:
-            return
-        self.stop()
-        
-        self.device_id = device_id
-        self.is_source = is_source
-        self.running = True
-        self.thread = threading.Thread(target=self._run, daemon=True)
-        self.thread.start()
+    def start(self, device_id: str, is_source: bool = False,
+              application_stream_ids: list[str] | None = None):
+        stream_ids = sorted({str(v) for v in (application_stream_ids or []) if v != ""})
+        application = application_stream_ids is not None
+        with self._process_lock:
+            if (self.running and self.is_healthy() and
+                    self.device_id == device_id and self.is_source == is_source and
+                    self.application == application and
+                    self.application_stream_ids == stream_ids):
+                return
+            self._stop_processes()
+            self.device_id = device_id
+            self.is_source = is_source
+            self.application = application
+            self.application_stream_ids = stream_ids
+            self.running = True
+            self._generation += 1
+            generation = self._generation
+            if application:
+                # Browsers can create one sink input per playing tab.
+                for stream_id in stream_ids:
+                    self._start_stream(stream_id, generation)
+            else:
+                self._start_device(generation)
 
-    def _run(self):
-        target_device = self.device_id
-        if not self.is_source:
-            target_device = self.device_id + ".monitor"
-            
-        cmd = [
-            'parecord',
-            '--raw',
-            '--format=s16le',
-            '--channels=2',
-            '--rate=44100',
-            '--latency-msec=30',
-            '--process-time-msec=10',
-            '--property=application.id=org.PulseAudio.pavucontrol',
-            '--device=' + target_device
-        ]
+    def _base_command(self) -> list[str]:
+        return ['parecord', '--raw', '--format=s16le', '--channels=2',
+                '--rate=44100', '--latency-msec=30', '--process-time-msec=10',
+                '--property=application.id=org.PulseAudio.pavucontrol']
+
+    @staticmethod
+    def _spawn(cmd: list[str]) -> subprocess.Popen | None:
         try:
-            self.proc = subprocess.Popen(
-                cmd,
-                stdout=subprocess.PIPE,
-                stderr=subprocess.DEVNULL
-            )
+            return subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
         except Exception:
             try:
                 cmd[0] = 'parec'
-                self.proc = subprocess.Popen(
-                    cmd,
-                    stdout=subprocess.PIPE,
-                    stderr=subprocess.DEVNULL
-                )
+                return subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
             except Exception:
-                self.running = False
-                return
+                return None
 
-        fd = self.proc.stdout.fileno()
-        flags = fcntl.fcntl(fd, fcntl.F_GETFL)
-        fcntl.fcntl(fd, fcntl.F_SETFL, flags | os.O_NONBLOCK)
+    def _start_device(self, generation: int):
+        target = self.device_id if self.is_source else self.device_id + ".monitor"
+        proc = self._spawn(self._base_command() + ['--device=' + target])
+        if proc:
+            with self._process_lock:
+                self._processes["device"] = proc
+            self._start_reader("device", proc, generation)
 
-        smooth_val = 0.0
-        decay = 0.85
+    def _start_stream(self, stream_id: str, generation: int):
+        proc = self._spawn(self._base_command() + ['--monitor-stream=' + stream_id])
+        if proc:
+            with self._process_lock:
+                self._processes[stream_id] = proc
+            self._start_reader(stream_id, proc, generation)
 
+    def _start_reader(self, key: str, proc: subprocess.Popen, generation: int):
+        thread = threading.Thread(target=self._read_stream, args=(key, proc, generation), daemon=True)
+        with self._process_lock:
+            self._threads.append(thread)
+        thread.start()
+
+    def _read_stream(self, key: str, proc: subprocess.Popen, generation: int):
         try:
-            while self.running:
+            fd = proc.stdout.fileno()
+            flags = fcntl.fcntl(fd, fcntl.F_GETFL)
+            fcntl.fcntl(fd, fcntl.F_SETFL, flags | os.O_NONBLOCK)
+        except Exception:
+            return
+        smooth_val = 0.0
+        try:
+            while self.running and generation == self._generation:
                 ready, _, _ = select.select([fd], [], [], 0.05)
                 if not ready:
                     continue
                 try:
-                    # Drain the pipe to keep real-time sync (8192 bytes ≈ 46ms of audio)
-                    data = self.proc.stdout.read(8192)
-                except (OSError, IOError) as e:
+                    data = proc.stdout.read(8192)
+                except (OSError, IOError) as exc:
                     import errno
-                    if getattr(e, 'errno', None) in (errno.EAGAIN, errno.EWOULDBLOCK):
+                    if getattr(exc, 'errno', None) in (errno.EAGAIN, errno.EWOULDBLOCK):
                         time.sleep(0.005)
-                    continue
+                        continue
+                    break
                 if not data:
                     break
-                
-                # Ensure the length is even for 16-bit short samples
                 if len(data) % 2 != 0:
                     data = data[:-1]
-                
                 if data:
                     samples = array.array('h', data)
                     if samples:
-                        # High-performance absolute peak calculation using builtins in C
-                        max_val = max(samples)
-                        min_val = min(samples)
+                        max_val, min_val = max(samples), min(samples)
                         peak_val = max(max_val, -min_val) / 32768.0
-                        smooth_val = max(peak_val, smooth_val * decay)
+                        smooth_val = max(peak_val, smooth_val * 0.85)
                         with self.lock:
-                            self.peak = smooth_val
+                            self._stream_peaks[key] = smooth_val
         except Exception:
             pass
         finally:
-            self.stop_proc()
+            with self.lock:
+                self._stream_peaks.pop(key, None)
 
     def get_peak(self) -> float:
         with self.lock:
-            return self.peak
+            return max(self._stream_peaks.values(), default=0.0)
 
-    def stop_proc(self):
-        if self.proc:
+    def is_healthy(self) -> bool:
+        with self._process_lock:
+            if not self.running:
+                return False
+            if self.application and not self.application_stream_ids:
+                return True
+            return bool(self._processes) and all(
+                proc.poll() is None for proc in self._processes.values()
+            )
+
+    def _stop_processes(self):
+        with self._process_lock:
+            processes = list(self._processes.values())
+            self._processes.clear()
+        for proc in processes:
             try:
-                self.proc.kill()
+                proc.kill()
             except OSError:
                 pass
+        for proc in processes:
             try:
-                self.proc.wait(timeout=0.1)
+                proc.wait(timeout=0.2)
             except Exception:
                 pass
-            self.proc = None
 
     def stop(self):
         self.running = False
-        self.stop_proc()
-        if self.thread:
-            self.thread.join(timeout=0.2)
-            self.thread = None
+        self._generation += 1
+        self._stop_processes()
+        with self._process_lock:
+            threads, self._threads = list(self._threads), []
+        for thread in threads:
+            thread.join(timeout=0.2)
         with self.lock:
+            self._stream_peaks.clear()
             self.peak = 0.0
 
 class VolumeControl(ActionBase):
@@ -234,6 +278,7 @@ class VolumeControl(ActionBase):
         self.presence_timer_id = 0
         self._event_proc = None
         self._poll_event = threading.Event()
+        self._last_monitor_device_id: str | None = None
 
     def on_ready(self) -> None:
         if getattr(self, "_on_ready_run", False):
@@ -273,6 +318,7 @@ class VolumeControl(ActionBase):
         threading.Thread(target=self._listen_for_volume_events, daemon=True).start()
 
     def _volume_poll_worker(self):
+        last_health_check = 0.0
         while self.running:
             self._poll_event.wait(timeout=1.0)
             if not self.running:
@@ -280,31 +326,47 @@ class VolumeControl(ActionBase):
             if self._poll_event.is_set():
                 self._poll_event.clear()
                 self._poll_system_volume_bg()
+                last_health_check = time.time()
+            elif time.time() - last_health_check >= 2.0:
+                # Detect a recorder that died independently of pactl events.
+                if not self.peak_monitor.is_healthy():
+                    self.restart_peak_monitor()
+                self._poll_system_volume_bg()
+                last_health_check = time.time()
 
     def _listen_for_volume_events(self):
         retry_count = 0
-        max_retries = 10
-        
         while self.running:
             proc = None
             try:
                 proc = subprocess.Popen(
-                    ["pactl", "subscribe"],
-                    stdout=subprocess.PIPE,
-                    stderr=subprocess.DEVNULL,
-                    text=True
+                    ["pactl", "subscribe"], stdout=subprocess.PIPE,
+                    stderr=subprocess.DEVNULL, text=True
                 )
                 self._event_proc = proc
-                retry_count = 0  # Reset on successful launch
-                
-                # Keep reading lines from pactl subscribe
+                retry_count = 0
                 while self.running and proc.poll() is None:
                     line = proc.stdout.readline()
                     if not line:
                         break
-                    if "change" in line and ("sink" in line or "source" in line):
+                    event_type = ""
+                    if "Event 'new'" in line:
+                        event_type = "new"
+                    elif "Event 'remove'" in line:
+                        event_type = "remove"
+                    elif "Event 'change'" in line:
+                        event_type = "change"
+
+                    if event_type and any(kind in line for kind in ("sink", "source")):
                         self._poll_event.set()
-                
+                        # Sink-input lifecycle changes invalidate application
+                        # monitor indices. Device lifecycle changes invalidate
+                        # the device monitor itself.
+                        if event_type in ("new", "remove"):
+                            if "sink-input" in line:
+                                self.restart_peak_monitor()
+                            elif any(kind in line for kind in ("sink #", "source #")):
+                                self.restart_peak_monitor()
                 if proc.poll() is None:
                     proc.kill()
             except Exception:
@@ -316,14 +378,11 @@ class VolumeControl(ActionBase):
 
             if not self.running:
                 break
-
+            # A PipeWire restart terminates pactl subscribe. Keep retrying so
+            # the plugin recovers without requiring StreamController restart.
             retry_count += 1
-            if retry_count > max_retries:
-                # Fall back to periodic polling timer
-                GLib.idle_add(self._start_fallback_polling)
-                break
-
-            time.sleep(min(5.0, retry_count * 0.5))
+            self.restart_peak_monitor()
+            time.sleep(min(5.0, 0.5 + retry_count * 0.5))
 
     def _start_fallback_polling(self):
         if not self.poll_timer_id and self.running:
@@ -351,6 +410,29 @@ class VolumeControl(ActionBase):
 
         settings = self.get_settings() or {}
         updated = False
+
+        # Repair settings written by older GTK callback signatures.  The
+        # callback's GParamObject was previously used as the slot suffix,
+        # producing keys such as ``pipewire_device_id_<GParamObject ...>``.
+        # Preserve those values under the first extra slot and remove the
+        # malformed keys.
+        malformed = [key for key in list(settings)
+                     if key.startswith("pipewire_device_id_<")
+                     or key.startswith("pipewire_device_name_<")]
+        if malformed:
+            for key in malformed:
+                value = settings.pop(key)
+                if key.startswith("pipewire_device_id_"):
+                    settings.setdefault("pipewire_device_id_3", value)
+                else:
+                    settings.setdefault("pipewire_device_name_3", value)
+            try:
+                saved_count = int(settings.get("device_count", 2) or 2)
+            except (TypeError, ValueError):
+                saved_count = 2
+            settings["device_count"] = max(saved_count, 3)
+            updated = True
+
         if not settings.get("device_type"):
             settings["device_type"] = "sink"
             updated = True
@@ -372,6 +454,20 @@ class VolumeControl(ActionBase):
             settings["pipewire_device_name_2"] = "System Default Audio Output" if dtype_2 == "sink" else "System Default Mic"
             updated = True
             
+        for slot in (2, 3, 4):
+            suffix = self._slot_suffix(slot)
+            if not settings.get("device_type" + suffix):
+                settings["device_type" + suffix] = "sink"
+                updated = True
+            dtype = settings.get("device_type" + suffix, "sink")
+            if not settings.get("pipewire_device_id" + suffix):
+                settings["pipewire_device_id" + suffix] = "@DEFAULT_SINK@" if dtype == "sink" else "@DEFAULT_SOURCE@"
+                settings["pipewire_device_name" + suffix] = "System Default Audio Output" if dtype == "sink" else "System Default Mic"
+                updated = True
+        if not settings.get("device_count"):
+            settings["device_count"] = 2
+            updated = True
+
         if updated:
             self.set_settings(settings)
             
@@ -437,56 +533,62 @@ class VolumeControl(ActionBase):
         self.on_remove()
 
     def _raw_event_callback(self, event: InputEvent, data: dict = None):
-        if event == Input.Dial.Events.TURN_CW:
-            self.change_volume(self.get_step_size())
-        elif event == Input.Dial.Events.TURN_CCW:
-            self.change_volume(-self.get_step_size())
-        elif event in [Input.Dial.Events.DOWN, Input.Dial.Events.SHORT_TOUCH_PRESS, Input.Touchscreen.Events.DRAG_LEFT, Input.Touchscreen.Events.DRAG_RIGHT]:
-            settings = self.get_settings() or {}
-            device_switch_enabled = settings.get("device_switch", False)
-            if event == Input.Dial.Events.DOWN:
-                self.toggle_mute()
-            elif event == Input.Dial.Events.SHORT_TOUCH_PRESS:
-                if device_switch_enabled:
-                    self.switch_active_device()
-        else:
-            super()._raw_event_callback(event, data)
+        self._handle_input_event(event, data, raw=True)
 
     def event_callback(self, event: InputEvent, data: dict = None):
+        self._handle_input_event(event, data, raw=False)
+
+    def _handle_input_event(self, event: InputEvent, data: dict = None, raw: bool = False):
         if event == Input.Dial.Events.TURN_CW:
             self.change_volume(self.get_step_size())
         elif event == Input.Dial.Events.TURN_CCW:
             self.change_volume(-self.get_step_size())
-        elif event in [Input.Dial.Events.DOWN, Input.Dial.Events.SHORT_TOUCH_PRESS, Input.Touchscreen.Events.DRAG_LEFT, Input.Touchscreen.Events.DRAG_RIGHT]:
-            settings = self.get_settings() or {}
-            device_switch_enabled = settings.get("device_switch", False)
-            if event == Input.Dial.Events.DOWN:
-                self.toggle_mute()
-            elif event == Input.Dial.Events.SHORT_TOUCH_PRESS:
-                if device_switch_enabled:
-                    self.switch_active_device()
+        elif event == Input.Dial.Events.DOWN:
+            self.toggle_mute()
+        elif event == Input.Dial.Events.SHORT_TOUCH_PRESS:
+            self.switch_active_device(1)
+        elif event == Input.Touchscreen.Events.DRAG_LEFT:
+            self.switch_active_device(-1)
+        elif event == Input.Touchscreen.Events.DRAG_RIGHT:
+            self.switch_active_device(1)
+        elif raw:
+            super()._raw_event_callback(event, data)
         else:
             super().event_callback(event, data)
 
-    def get_active_device_type(self) -> str:
-        settings = self.get_settings() or {}
-        active = getattr(self, "active_device_index", 1)
-        if active == 2 and settings.get("device_switch", False):
-            return settings.get("device_type_2", "sink")
-        return settings.get("device_type", "sink")
+    @staticmethod
+    def _slot_suffix(slot: int) -> str:
+        return "" if slot == 1 else f"_{slot}"
 
-    def switch_active_device(self):
+    def _slot_setting(self, key: str, slot: int | None = None, default=None):
+        settings = self.get_settings() or {}
+        slot = slot or getattr(self, "active_device_index", 1)
+        return settings.get(key + self._slot_suffix(slot), default)
+
+    def get_active_device_type(self) -> str:
+        return self._slot_setting("device_type", default="sink")
+
+    def get_active_app_target(self) -> str:
+        return self._slot_setting("app_name", default="")
+
+    def get_enabled_device_count(self) -> int:
+        try:
+            count = int(self.get_settings().get("device_count", 2))
+        except (AttributeError, TypeError, ValueError):
+            count = 2
+        return max(1, min(4, count))
+
+    def switch_active_device(self, direction: int = 1):
         settings = self.get_settings() or {}
         if not settings.get("device_switch", False):
             return
-            
-        self.active_device_index = 2 if getattr(self, "active_device_index", 1) == 1 else 1
-        
-        # Load the volume and mute status of the new active device quickly
+        count = self.get_enabled_device_count()
+        active = getattr(self, "active_device_index", 1)
+        self.active_device_index = next_slot_index(active, count, direction)
+
         vol, mute = self.get_system_volume_status()
         self.current_volume = vol
         self.last_mute = mute
-        
         self.restart_peak_monitor()
         self.update_ui_rendering(force=True)
 
@@ -552,35 +654,46 @@ class VolumeControl(ActionBase):
         return device_id
 
     def get_configured_device_id(self) -> str:
-        settings = self.get_settings() or {}
-        active = getattr(self, "active_device_index", 1)
-        if active == 2 and settings.get("device_switch", False):
-            dtype = settings.get("device_type_2", "sink")
-            default_id = "@DEFAULT_AUDIO_SOURCE@" if dtype == "source" else "@DEFAULT_AUDIO_SINK@"
-            dev_id = settings.get("pipewire_device_id_2", default_id)
-        else:
-            dtype = settings.get("device_type", "sink")
-            default_id = "@DEFAULT_AUDIO_SOURCE@" if dtype == "source" else "@DEFAULT_AUDIO_SINK@"
-            dev_id = settings.get("pipewire_device_id", default_id)
-            
+        dtype = self.get_active_device_type()
+        default_id = "@DEFAULT_AUDIO_SOURCE@" if dtype == "source" else "@DEFAULT_AUDIO_SINK@"
+        dev_id = self._slot_setting("pipewire_device_id", default=default_id)
         if dtype == "app":
             return self.resolve_device_id("@DEFAULT_SINK@")
-
         if dev_id in ["@DEFAULT_AUDIO_SINK@", "@DEFAULT_SINK@"]:
             target_id = "@DEFAULT_SINK@"
         elif dev_id in ["@DEFAULT_AUDIO_SOURCE@", "@DEFAULT_SOURCE@"]:
             target_id = "@DEFAULT_SOURCE@"
         else:
             target_id = dev_id
-            
         return self.resolve_device_id(target_id)
+
+    def get_matching_application_streams(self, app_target: str) -> list[dict]:
+        if not app_target:
+            return []
+        target = app_target.lower().strip()
+        return [stream for stream in self.get_application_streams()
+                if target in stream["name"].lower()
+                or target in stream.get("binary", "").lower()
+                or target == str(stream["id"])]
+
+    def is_selected_device_available(self) -> bool:
+        dtype = self.get_active_device_type()
+        if dtype == "app":
+            return bool(self.get_matching_application_streams(self.get_active_app_target()))
+        device_id = self.get_configured_device_id()
+        sinks, sources = self.get_pipewire_devices()
+        devices = sinks if dtype == "sink" else sources
+        return any(device_id == item[0] for item in devices)
 
     def restart_peak_monitor(self):
         def _bg_restart():
-            device_id = self.get_configured_device_id()
             dtype = self.get_active_device_type()
-            is_source = (dtype == "source")
-            self.peak_monitor.start(device_id, is_source)
+            device_id = self.get_configured_device_id()
+            if dtype == "app":
+                stream_ids = [str(s["id"]) for s in self.get_matching_application_streams(self.get_active_app_target())]
+                self.peak_monitor.start(device_id, False, application_stream_ids=stream_ids)
+            else:
+                self.peak_monitor.start(device_id, dtype == "source")
         threading.Thread(target=_bg_restart, daemon=True).start()
 
     def on_tick_update(self) -> bool:
@@ -640,6 +753,13 @@ class VolumeControl(ActionBase):
                 self.current_volume = vol
                 self.last_mute = mute
                 GLib.idle_add(self.update_ui_rendering)
+
+            # A default device can change externally. Re-resolve it and
+            # rebuild the recorder so the meter follows the new endpoint.
+            device_id = self.get_configured_device_id()
+            if self._last_monitor_device_id is not None and device_id != self._last_monitor_device_id:
+                self.restart_peak_monitor()
+            self._last_monitor_device_id = device_id
         finally:
             self._is_polling = False
 
@@ -729,7 +849,6 @@ class VolumeControl(ActionBase):
         Returns a list of dicts: [{'id': str, 'name': str, 'binary': str, 'icon': str, 'volume': int, 'mute': bool}]
         """
         apps = []
-        seen_names = set()
 
         # 1. Try pulsectl first (native Python binding)
         try:
@@ -750,51 +869,13 @@ class VolumeControl(ActionBase):
                             "volume": vol,
                             "mute": bool(si.mute)
                         })
-                        seen_names.add(name.lower())
         except Exception:
             pass
 
-        # 2. Try pw-dump / wpctl for modern PipeWire environments
-        if not apps:
-            try:
-                import subprocess, json
-                out = subprocess.check_output(["pw-dump"], text=True, stderr=subprocess.DEVNULL)
-                data = json.loads(out)
-                for obj in data:
-                    info = obj.get("info", {})
-                    props = info.get("props", {})
-                    media_class = props.get("media.class", "")
-                    if "Stream/Output/Audio" in media_class or "Audio/Sink" in media_class:
-                        name = props.get("application.name") or props.get("node.description") or props.get("node.name")
-                        binary = props.get("application.process.binary")
-                        icon = props.get("application.icon-name") or props.get("application.icon_name")
-                        node_id = str(obj.get("id"))
-                        if name and name.lower() not in seen_names:
-                            vol = 100
-                            mute = False
-                            try:
-                                vout = subprocess.check_output(["wpctl", "get-volume", node_id], text=True, stderr=subprocess.DEVNULL)
-                                import re
-                                m = re.search(r'Volume:\s*([\d\.]+)', vout)
-                                if m:
-                                    vol = int(round(float(m.group(1)) * 100))
-                                if "[MUTED]" in vout:
-                                    mute = True
-                            except Exception:
-                                pass
-                            apps.append({
-                                "id": node_id,
-                                "name": name,
-                                "binary": binary or name.lower(),
-                                "icon": icon,
-                                "volume": vol,
-                                "mute": mute
-                            })
-                            seen_names.add(name.lower())
-            except Exception:
-                pass
-
-        # 3. Try pactl fallback
+        # pactl exposes Pulse sink-input indices, which are also the stream
+        # identifiers accepted by parecord --monitor-stream. Keep this ahead
+        # of pw-dump: PipeWire node IDs are not sink-input indices.
+        # 2. Try pactl fallback
         if not apps:
             try:
                 out = self.run_cmd(["pactl", "list", "sink-inputs"])
@@ -808,7 +889,7 @@ class VolumeControl(ActionBase):
                 for line in out.splitlines():
                     line_s = line.strip()
                     if line.startswith("Sink Input #"):
-                        if current_name and current_name.lower() not in seen_names:
+                        if current_name:
                             apps.append({
                                 "id": current_id,
                                 "name": current_name,
@@ -817,7 +898,6 @@ class VolumeControl(ActionBase):
                                 "volume": current_vol,
                                 "mute": current_mute
                             })
-                            seen_names.add(current_name.lower())
                         current_id = line.split("#")[-1].strip()
                         current_name = None
                         current_icon = None
@@ -836,7 +916,7 @@ class VolumeControl(ActionBase):
                         vm = re.search(r'/\s*(\d+)%', line_s)
                         if vm:
                             current_vol = int(vm.group(1))
-                if current_name and current_name.lower() not in seen_names:
+                if current_name:
                     apps.append({
                         "id": current_id,
                         "name": current_name,
@@ -1065,10 +1145,7 @@ class VolumeControl(ActionBase):
     def get_system_volume_status(self) -> "tuple[int, bool]":
         dtype = self.get_active_device_type()
         if dtype == "app":
-            settings = self.get_settings() or {}
-            active = getattr(self, "active_device_index", 1)
-            app_target = settings.get("app_name_2" if (active == 2 and settings.get("device_switch", False)) else "app_name", "")
-            vol, mute, _, _ = self.get_application_status(app_target)
+            vol, mute, _, _ = self.get_application_status(self.get_active_app_target())
             return vol, mute
         device_id = self.get_configured_device_id()
         return self.get_pipewire_status(device_id)
@@ -1118,10 +1195,7 @@ class VolumeControl(ActionBase):
     def _change_volume_bg(self, target_vol: int):
         dtype = self.get_active_device_type()
         if dtype == "app":
-            settings = self.get_settings() or {}
-            active = getattr(self, "active_device_index", 1)
-            app_target = settings.get("app_name_2" if (active == 2 and settings.get("device_switch", False)) else "app_name", "")
-            self.change_application_volume(app_target, target_vol)
+            self.change_application_volume(self.get_active_app_target(), target_vol)
         else:
             device_id = self.get_configured_device_id()
             self.change_pipewire_volume(device_id, target_vol)
@@ -1156,10 +1230,7 @@ class VolumeControl(ActionBase):
     def _toggle_mute_bg(self):
         dtype = self.get_active_device_type()
         if dtype == "app":
-            settings = self.get_settings() or {}
-            active = getattr(self, "active_device_index", 1)
-            app_target = settings.get("app_name_2" if (active == 2 and settings.get("device_switch", False)) else "app_name", "")
-            self.toggle_application_mute(app_target)
+            self.toggle_application_mute(self.get_active_app_target())
         else:
             device_id = self.get_configured_device_id()
             self.toggle_pipewire_mute(device_id)
@@ -1341,12 +1412,13 @@ class VolumeControl(ActionBase):
         device_switch_enabled = settings.get("device_switch", False)
         volume_format = settings.get("volume_format", "percent")
         
-        if active == 2 and device_switch_enabled:
-            custom_icon_path = settings.get("custom_icon_2", "")
-            custom_name = settings.get("custom_name_2", "")
-            pw_name = settings.get("pipewire_device_name_2", "Default Sink")
-            dtype = settings.get("device_type_2", "sink")
-            app_target = settings.get("app_name_2", "")
+        if device_switch_enabled:
+            suffix = self._slot_suffix(active)
+            custom_icon_path = settings.get("custom_icon" + suffix, "")
+            custom_name = settings.get("custom_name" + suffix, "")
+            pw_name = settings.get("pipewire_device_name" + suffix, "Default Sink")
+            dtype = settings.get("device_type" + suffix, "sink")
+            app_target = settings.get("app_name" + suffix, "")
         else:
             custom_icon_path = settings.get("custom_icon", "")
             custom_name = settings.get("custom_name", "")
@@ -1378,7 +1450,15 @@ class VolumeControl(ActionBase):
             font_path,
             active,
             device_switch_enabled,
-            background_transparency
+            background_transparency,
+            self.get_active_device_type() != "app" and not self.is_selected_device_available(),
+            self.get_enabled_device_count(),
+            tuple(settings.get(f"custom_name{suffix}", "") for suffix in ("", "_2", "_3", "_4")),
+            tuple(settings.get(f"custom_icon{suffix}", "") for suffix in ("", "_2", "_3", "_4")),
+            tuple(settings.get(f"pipewire_device_id{suffix}", "") for suffix in ("", "_2", "_3", "_4")),
+            tuple(settings.get(f"pipewire_device_name{suffix}", "") for suffix in ("", "_2", "_3", "_4")),
+            tuple(settings.get(f"app_name{suffix}", "") for suffix in ("", "_2", "_3", "_4")),
+            tuple(settings.get(f"device_type{suffix}", "sink") for suffix in ("", "_2", "_3", "_4"))
         )
 
         cx, cy = 70 * RENDER_SCALE, 104 * RENDER_SCALE
@@ -1476,8 +1556,9 @@ class VolumeControl(ActionBase):
                 except Exception:
                     self._cached_font_title = ImageFont.load_default()
                     
-                # In dB mode, use 16px font to ensure '-xx.x dB' fits comfortably
-                vol_font_size = 15 if volume_format == "db" else 19
+                # Match the primary value size to the app title. The rendered
+                # image is supersampled at 2x, so both use the same final size.
+                vol_font_size = title_font_size
                 try:
                     if vol_font_file:
                         self._cached_font_vol = ImageFont.truetype(vol_font_file, vol_font_size * RENDER_SCALE)
@@ -1645,6 +1726,27 @@ class VolumeControl(ActionBase):
                 mid_draw.text((left_bound * RENDER_SCALE, 16 * RENDER_SCALE), title_text_to_draw, font=font_title_to_draw, fill=(220, 222, 230, 255), anchor="lm")
             except TypeError:
                 mid_draw.text((left_bound * RENDER_SCALE, (16 - 8) * RENDER_SCALE), title_text_to_draw, font=font_title_to_draw, fill=(220, 222, 230, 255))
+
+            # Offline indicator for a removed/unavailable selected endpoint
+            if self.get_active_device_type() != "app" and not self.is_selected_device_available():
+                mid_draw.rounded_rectangle(
+                    [(2 * RENDER_SCALE, 2 * RENDER_SCALE),
+                     (198 * RENDER_SCALE, 98 * RENDER_SCALE)],
+                    radius=12 * RENDER_SCALE, outline=(239, 68, 68, 255),
+                    width=2 * RENDER_SCALE
+                )
+                mid_draw.text((165 * RENDER_SCALE, 88 * RENDER_SCALE), "OFFLINE",
+                              font=font_vol, fill=(239, 68, 68, 255), anchor="mm")
+
+            # Selected device slot indicator
+            if device_switch_enabled:
+                slot_label = f"{active}/{self.get_enabled_device_count()}"
+                try:
+                    slot_font = ImageFont.truetype(font_file, 9 * RENDER_SCALE) if font_file else ImageFont.load_default()
+                except Exception:
+                    slot_font = ImageFont.load_default()
+                mid_draw.text((10 * RENDER_SCALE, 88 * RENDER_SCALE), slot_label,
+                              font=slot_font, fill=(160, 162, 170, 255), anchor="lm")
 
             # Draw Device Switch Icon in top-right corner
             icon_to_draw = None
@@ -1967,10 +2069,97 @@ class VolumeControl(ActionBase):
         finally:
             self._updating_app_dropdown_2 = False
 
+    def _get_slot_devices(self, slot: int) -> list:
+        suffix = self._slot_suffix(slot)
+        settings = self.get_settings() or {}
+        dtype = settings.get("device_type" + suffix, "sink")
+        default_id = "@DEFAULT_SINK@" if dtype == "sink" else "@DEFAULT_SOURCE@"
+        default_name = "System Default Audio Output" if dtype == "sink" else "System Default Mic"
+        devices = [(default_id, default_name)]
+        sinks, sources = self.get_pipewire_devices()
+        devices.extend(sinks if dtype == "sink" else sources)
+        return devices
+
+    def _update_device_dropdown_slot(self, slot: int):
+        suffix = self._slot_suffix(slot)
+        selector = getattr(self, f"pw_device_selector_{slot}", None)
+        if selector is None:
+            return
+        settings = self.get_settings() or {}
+        dtype = settings.get("device_type" + suffix, "sink")
+        devices = self._get_slot_devices(slot)
+        model = Gtk.StringList()
+        for _, display_name in devices:
+            model.append(display_name)
+        selector.set_model(model)
+        default_id = "@DEFAULT_SINK@" if dtype == "sink" else "@DEFAULT_SOURCE@"
+        current = settings.get("pipewire_device_id" + suffix, default_id)
+        selected = 0
+        for index, (device_id, _) in enumerate(devices):
+            if device_id == current:
+                selected = index
+                break
+        selector.set_selected(selected)
+
+    def _update_app_dropdown_slot(self, slot: int):
+        suffix = self._slot_suffix(slot)
+        selector = getattr(self, f"app_selector_{slot}", None)
+        if selector is None:
+            return
+        names = []
+        for stream in self.get_application_streams():
+            if stream["name"] not in names:
+                names.append(stream["name"])
+        names.append("Custom Application...")
+        model = Gtk.StringList()
+        for name in names:
+            model.append(name)
+        selector.set_model(model)
+        current = (self.get_settings() or {}).get("app_name" + suffix, "")
+        selector.set_selected(names.index(current) if current in names else len(names) - 1)
+
+    def _create_extra_slot_rows(self, slot: int) -> list:
+        suffix = self._slot_suffix(slot)
+        settings = self.get_settings() or {}
+        type_model = Gtk.StringList()
+        for label in ("Output (sink)", "Input (source)", "Application Stream"):
+            type_model.append(label)
+        dtype = settings.get("device_type" + suffix, "sink")
+        type_row = Adw.ComboRow(model=type_model, title=f"Device Type {slot}")
+        type_row.set_selected(0 if dtype == "sink" else (1 if dtype == "source" else 2))
+        device_row = Adw.ComboRow(title=f"PipeWire Device {slot}")
+        app_row = Adw.ComboRow(title=f"Application {slot}")
+        custom_app = Adw.EntryRow(title=f"Application Process / Name {slot}",
+                                  text=settings.get("app_name" + suffix, ""))
+        name_row = Adw.EntryRow(title=f"Device Name {slot}",
+                                text=settings.get("custom_name" + suffix, ""))
+        icon_row = Adw.ActionRow(title=f"Device Icon {slot}")
+        choose_icon = Gtk.Button.new_from_icon_name("document-open-symbolic")
+        clear_icon = Gtk.Button.new_from_icon_name("edit-clear-symbolic")
+        icon_row.add_suffix(choose_icon)
+        icon_row.add_suffix(clear_icon)
+        setattr(self, f"type_selector_{slot}", type_row)
+        setattr(self, f"pw_device_selector_{slot}", device_row)
+        setattr(self, f"app_selector_{slot}", app_row)
+        setattr(self, f"custom_app_row_{slot}", custom_app)
+        setattr(self, f"custom_name_row_{slot}", name_row)
+        setattr(self, f"icon_row_{slot}", icon_row)
+        self._update_device_dropdown_slot(slot)
+        self._update_app_dropdown_slot(slot)
+        type_row.connect("notify::selected-item", self.on_extra_slot_type_changed, slot)
+        device_row.connect("notify::selected-item", self.on_extra_slot_device_changed, slot)
+        app_row.connect("notify::selected-item", self.on_extra_slot_app_changed, slot)
+        custom_app.connect("notify::text", self.on_extra_slot_custom_app_changed, slot)
+        name_row.connect("notify::text", self.on_extra_slot_name_changed, slot)
+        choose_icon.connect("clicked", self.on_extra_slot_choose_icon, slot)
+        clear_icon.connect("clicked", self.on_extra_slot_clear_icon, slot)
+        return [type_row, device_row, app_row, custom_app, name_row, icon_row]
+
     def update_visibility(self, active: bool):
         settings = self.get_settings() or {}
         dtype = settings.get("device_type", "sink")
         dtype_2 = settings.get("device_type_2", "sink")
+        count = self.get_enabled_device_count()
         
         # Primary device controls visibility
         is_app = (dtype == "app")
@@ -1996,6 +2185,24 @@ class VolumeControl(ActionBase):
             self.app_selector_2.set_visible(active and is_app_2)
         if hasattr(self, "custom_app_row_2"):
             self.custom_app_row_2.set_visible(active and is_app_2)
+
+        for slot in (3, 4):
+            suffix = self._slot_suffix(slot)
+            slot_type = settings.get("device_type" + suffix, "sink")
+            visible = active and slot <= count
+            for name in ("type_selector", "custom_name_row", "icon_row"):
+                row = getattr(self, f"{name}_{slot}", None)
+                if row:
+                    row.set_visible(visible)
+            device_row = getattr(self, f"pw_device_selector_{slot}", None)
+            app_row = getattr(self, f"app_selector_{slot}", None)
+            custom_app = getattr(self, f"custom_app_row_{slot}", None)
+            if device_row:
+                device_row.set_visible(visible and slot_type != "app")
+            if app_row:
+                app_row.set_visible(visible and slot_type == "app")
+            if custom_app:
+                custom_app.set_visible(visible and slot_type == "app")
 
         if hasattr(self, "custom_name_row"):
             if active:
@@ -2074,6 +2281,18 @@ class VolumeControl(ActionBase):
         )
         device_switch_active = settings.get("device_switch", False)
         self.device_switch_row.set_active(device_switch_active)
+
+        # 6. Number of devices available to the selector
+        self.device_count_model = Gtk.StringList()
+        for count in range(2, 5):
+            self.device_count_model.append(str(count))
+        self.device_count_selector = Adw.ComboRow(
+            model=self.device_count_model,
+            title="Selectable Devices",
+            subtitle="Tap the dial to cycle; Device Switch must be enabled"
+        )
+        self.device_count_selector.set_selected(self.get_enabled_device_count() - 2)
+        self.device_count_selector.connect("notify::selected-item", self.on_device_count_changed)
 
         # 6. Device Type 2 Selector
         self.type_model_2 = Gtk.StringList()
@@ -2246,6 +2465,10 @@ class VolumeControl(ActionBase):
         self.icon_expander.add_row(self.icon_row)
         self.icon_expander.add_row(self.icon_row_2)
         
+        extra_slot_rows = []
+        for slot in (3, 4):
+            extra_slot_rows.extend(self._create_extra_slot_rows(slot))
+
         # Update visibility of conditional rows based on initial state
         self.update_visibility(device_switch_active)
         
@@ -2257,10 +2480,12 @@ class VolumeControl(ActionBase):
             self.custom_app_row,
             self.vol_format_selector,
             self.device_switch_row,
+            self.device_count_selector,
             self.type_selector_2,
             self.pw_device_selector_2,
             self.app_selector_2,
             self.custom_app_row_2,
+            *extra_slot_rows,
             self.step_selector,
             self.live_meter_row,
             self.background_transparency_row,
@@ -2514,6 +2739,133 @@ class VolumeControl(ActionBase):
             self.last_mute = mute
             self.restart_peak_monitor()
             
+        self.update_ui_rendering(force=True)
+
+    def on_device_count_changed(self, combo, *args):
+        settings = self.get_settings() or {}
+        count = combo.get_selected() + 2
+        settings["device_count"] = count
+        # Selecting three or four devices is only useful when switching is
+        # enabled. Enable it automatically so the count cannot appear to be
+        # ignored when the user taps the dial.
+        if count > 2:
+            settings["device_switch"] = True
+            if hasattr(self, "device_switch_row"):
+                self.device_switch_row.set_active(True)
+        self.set_settings(settings)
+        if self.active_device_index > count:
+            self.active_device_index = 1
+        self.update_visibility(settings.get("device_switch", False))
+        self.update_ui_rendering(force=True)
+
+    def _enable_slot_count(self, settings: dict, slot: int) -> None:
+        """Make an edited extra slot immediately selectable."""
+        try:
+            current_count = int(settings.get("device_count", 2))
+        except (TypeError, ValueError):
+            current_count = 2
+        count = max(2, min(4, max(current_count, slot)))
+        settings["device_count"] = count
+        if count > 2:
+            settings["device_switch"] = True
+            if hasattr(self, "device_switch_row"):
+                self.device_switch_row.set_active(True)
+        if hasattr(self, "device_count_selector"):
+            self.device_count_selector.set_selected(count - 2)
+
+    def on_extra_slot_type_changed(self, combo, *args):
+        slot = args[-1]
+        suffix = self._slot_suffix(slot)
+        index = combo.get_selected()
+        dtype = {0: "sink", 1: "source", 2: "app"}.get(index, "sink")
+        settings = self.get_settings() or {}
+        settings["device_type" + suffix] = dtype
+        default_id = "@DEFAULT_SINK@" if dtype == "sink" else "@DEFAULT_SOURCE@"
+        default_name = "System Default Audio Output" if dtype == "sink" else "System Default Mic"
+        settings["pipewire_device_id" + suffix] = default_id
+        settings["pipewire_device_name" + suffix] = default_name
+        self._enable_slot_count(settings, slot)
+        self.set_settings(settings)
+        self._update_device_dropdown_slot(slot)
+        self.update_visibility(settings.get("device_switch", False))
+        if self.active_device_index == slot:
+            self.restart_peak_monitor()
+        self.update_ui_rendering(force=True)
+
+    def on_extra_slot_device_changed(self, combo, *args):
+        slot = args[-1]
+        suffix = self._slot_suffix(slot)
+        settings = self.get_settings() or {}
+        devices = self._get_slot_devices(slot)
+        index = combo.get_selected()
+        if 0 <= index < len(devices):
+            device_id, name = devices[index]
+            settings["pipewire_device_id" + suffix] = device_id
+            settings["pipewire_device_name" + suffix] = name
+            self._enable_slot_count(settings, slot)
+            self.set_settings(settings)
+            if self.active_device_index == slot:
+                self.restart_peak_monitor()
+            self.update_ui_rendering(force=True)
+
+    def on_extra_slot_app_changed(self, combo, *args):
+        slot = args[-1]
+        suffix = self._slot_suffix(slot)
+        settings = self.get_settings() or {}
+        names = []
+        for stream in self.get_application_streams():
+            if stream["name"] not in names:
+                names.append(stream["name"])
+        names.append("Custom Application...")
+        index = combo.get_selected()
+        if 0 <= index < len(names) and names[index] != "Custom Application...":
+            settings["app_name" + suffix] = names[index]
+            self._enable_slot_count(settings, slot)
+            self.set_settings(settings)
+            if self.active_device_index == slot:
+                self.restart_peak_monitor()
+            self.update_ui_rendering(force=True)
+
+    def on_extra_slot_custom_app_changed(self, entry, *args):
+        slot = args[-1]
+        value = entry.get_text().strip()
+        if not value:
+            return
+        suffix = self._slot_suffix(slot)
+        settings = self.get_settings() or {}
+        settings["app_name" + suffix] = value
+        self._enable_slot_count(settings, slot)
+        self.set_settings(settings)
+        if self.active_device_index == slot:
+            self.restart_peak_monitor()
+        self.update_ui_rendering(force=True)
+
+    def on_extra_slot_name_changed(self, entry, *args):
+        slot = args[-1]
+        suffix = self._slot_suffix(slot)
+        settings = self.get_settings() or {}
+        settings["custom_name" + suffix] = entry.get_text()
+        self.set_settings(settings)
+        self.update_ui_rendering(force=True)
+
+    def on_extra_slot_choose_icon(self, button, slot):
+        suffix = self._slot_suffix(slot)
+        settings = self.get_settings() or {}
+        current = settings.get("custom_icon" + suffix, "")
+        def selected(path):
+            if not path:
+                return
+            current_settings = self.get_settings() or {}
+            current_settings["custom_icon" + suffix] = path
+            self.set_settings(current_settings)
+            self.update_ui_rendering(force=True)
+        GLib.idle_add(gl.app.let_user_select_asset, current, selected)
+
+    def on_extra_slot_clear_icon(self, button, slot):
+        suffix = self._slot_suffix(slot)
+        settings = self.get_settings() or {}
+        settings["custom_icon" + suffix] = ""
+        self.set_settings(settings)
         self.update_ui_rendering(force=True)
 
     def font_name_to_path(self, font_name: str) -> str:

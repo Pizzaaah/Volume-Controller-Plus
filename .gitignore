@@ -160,3 +160,15 @@ cython_debug/
 #.idea/
 
 VERSION
+notes.md
+
+# Test files and local development configuration
+tests/
+test_*.py
+*_test.py
+conftest.py
+.pytest_cache/
+.tox/
+.nox/
+.idea/
+.vscode/

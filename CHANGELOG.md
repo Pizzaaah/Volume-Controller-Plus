@@ -2,6 +2,15 @@
 
 All notable changes to **Volume Controller Plus** will be documented in this file.
 
+## [1.2.0] - 2026-11-28
+
+### 🔊 Audio Engine Improvements
+- **Per-Application Peak Meters**: Application streams now record their own Pulse sink-input instead of the output-device monitor. Multiple browser streams are monitored independently and the highest peak is displayed, so a Spotify meter no longer follows Firefox or the combined device output.
+- **PipeWire Recovery**: The event subscription and peak recorder now recover automatically after PipeWire restarts, recorder failures, device removal, and application stream recreation.
+- **Device Change Detection**: Default-device changes are detected and the live meter follows the new endpoint. Removed devices are shown as offline.
+- **Four-Device Selection**: Configure up to four sinks, sources, or application streams and cycle through them with touchscreen tap or horizontal drag.
+- **Consistent Typography**: The percentage value now uses the same font size as the application title.
+
 ## [1.1.2] - 2026-11-28
 
 ### 🎨 Visual & UI Design Enhancements
